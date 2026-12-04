@@ -105,20 +105,18 @@ npm run build         # vue-tsc + vite 构建验证
 
 ```mermaid
 flowchart LR
-    U[浏览器] --> F["前端 Worker race-fore-end<br/>intellicoretech.cn"]
-    F --> G["API 网关 Worker intellicore-worker<br/>api.intellicoretech.cn"]
-    G --> T["Cloudflare Tunnel<br/>race-backend-tunnel"]
-    T --> B["后端 FastAPI<br/>8.156.70.151:8000"]
+    U[浏览器] --> F["前端 Worker race-fore-end<br/>assess.feichuan.ltd"]
+    F --> T["Cloudflare Tunnel<br/>assess-api.feichuan.ltd"]
+    T --> B["后端 FastAPI :8000"]
 ```
 
-- 前端静态站：Worker `race-fore-end`，自定义域名 `intellicoretech.cn`，git 集成自动部署
-- API 网关：Worker `intellicore-worker`，路由 `api.intellicoretech.cn/*`，将请求代理到 `backend.intellicoretech.cn`
-- 后端隧道：`race-backend-tunnel`（backend.intellicoretech.cn → 后端 :8000）
-- 网关源码存档：`cloudflare/intellicore-worker/`（worker.js / metadata.json / wrangler.jsonc）
+- 前端静态站：Worker `race-fore-end`，自定义域名 `assess.feichuan.ltd`。
+- 浏览器通过同源 `/api/v1` 访问 API；Worker 通过 `assess-api.feichuan.ltd` 转发至现有后端隧道。
+- 旧网关源码保留在 `cloudflare/intellicore-worker/`，不用于新生产入口。
 
 ### 本地部署步骤（若需手动）
 
 1. `npm run build` 生成 `dist`
 2. 上传到 `race-fore-end` Worker（静态资源 Worker，或用 wrangler `[assets]`）
-3. 默认按域名自动选择生产或预览 API；如需覆盖，再配置 `.env.production` 中的 `VITE_API_BASE_URL`
-4. 部署后访问 https://intellicoretech.cn
+3. 默认使用同源 `/api/v1`；如需独立环境覆盖，再设置 `VITE_API_BASE_URL`
+4. 部署后访问 https://assess.feichuan.ltd
