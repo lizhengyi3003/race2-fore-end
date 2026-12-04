@@ -20,7 +20,7 @@
   },
   "workers_dev": true,
   "vars": {
-    "BACKEND_ORIGIN": "https://backend.intellicoretech.cn"
+    "BACKEND_ORIGIN": "https://assess-api.feichuan.ltd"
   },
   "routes": [
     {
