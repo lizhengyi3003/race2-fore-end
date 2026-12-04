@@ -11,7 +11,9 @@
     "run_worker_first": ["/api/*", "/admin", "/admin/*", "/healthz"],
     "not_found_handling": "single-page-application"
   },
+  "version_metadata": { "binding": "WORKER_VERSION" },
   "workers_dev": true,
+  "preview_urls": false,
   "vars": { "BACKEND_ORIGIN": "https://backend.intellicoretech.cn" },
   "routes": [
     { "pattern": "intellicoretech.cn", "custom_domain": true },

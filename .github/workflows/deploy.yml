@@ -28,13 +28,36 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
-      - run: |
+      - name: Deploy and verify the public site
+        run: |
+          set -euo pipefail
           latest=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq '.sha')
           if [ "$latest" != "$REVISION" ]; then
             echo 'Skipping superseded revision'
             exit 0
           fi
-          npx wrangler deploy
+          npx wrangler deploy --tag "$REVISION"
+          retry() {
+            local attempt
+            for attempt in 1 2 3 4 5; do
+              if "$@"; then return 0; fi
+              if [[ "$attempt" != 5 ]]; then sleep 3; fi
+            done
+            printf 'Smoke check failed: %s\n' "$*" >&2
+            return 1
+          }
+          verify_worker() {
+            curl --fail --silent --show-error --max-time 15 "$1/healthz?revision=$REVISION" |
+              jq -e --arg revision "$REVISION" '.status == "ok" and .service == "race3-frontend" and .revision == $revision'
+          }
+          verify_dashboard() {
+            curl --fail --silent --show-error --max-time 15 "$1/api/v1/dashboard/stats" |
+              jq -e '.code == 200 and (.data.totalAssess | type == "number")'
+          }
+          for origin in https://intellicoretech.cn https://api.intellicoretech.cn; do
+            retry verify_worker "$origin"
+            retry verify_dashboard "$origin"
+          done
         env:
           GH_TOKEN: ${{ github.token }}
           REVISION: ${{ github.event.workflow_run.head_sha }}
