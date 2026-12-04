@@ -42,3 +42,14 @@ test('preserves SSE response bodies and content type', async () => {
     assert.equal(await response.text(), 'data: {"state":"running"}\n\n')
   } finally { globalThis.fetch = original }
 })
+
+test('health exposes the deployed Worker version tag and is never cached', async () => {
+  const revision = 'a'.repeat(40)
+  const response = await worker.fetch(new Request('https://site.test/healthz?revision=untrusted'), {
+    WORKER_VERSION: { tag: revision },
+  })
+  assert.equal(response.headers.get('Cache-Control'), 'no-store')
+  assert.deepEqual(await response.json(), { status: 'ok', service: 'race3-frontend', revision })
+  const local = await worker.fetch(new Request('https://site.test/healthz'), {})
+  assert.equal((await local.json()).revision, null)
+})
