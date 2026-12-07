@@ -4,39 +4,457 @@ on:
     workflows: [Frontend CI]
     types: [completed]
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      operation:
+        type: choice
+        options: [prepare, preview, production]
+        default: prepare
+        required: true
+      ci_run_id:
+        type: string
+        required: true
+      ci_run_attempt:
+        type: string
+        required: true
+      artifact_id:
+        type: string
+        required: true
+      artifact_digest:
+        type: string
+        required: true
+      payload_sha256:
+        type: string
+        required: true
+      preview_receipt_id:
+        type: string
+      preview_receipt_digest:
+        type: string
+      preview_reviewed:
+        type: boolean
+        default: false
 permissions:
   contents: read
-  deployments: write
+  actions: read
 concurrency:
+  # This workflow is the sole normal publisher; this cannot fence cloud administrators.
   group: production-deploy
   cancel-in-progress: false
 jobs:
-  deploy:
-    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+  verify:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      verifier_b64: ${{ steps.release.outputs.verifier_b64 }}
+    steps:
+      - name: Verify the exact upstream artifact without cloud credentials
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OPERATION: ${{ inputs.operation || 'prepare' }}
+          PREVIEW_PHASE_ENABLED: ${{ vars.RACE3_PREVIEW_ENABLED }}
+          PRODUCTION_PHASE_ENABLED: ${{ vars.RACE3_PRODUCTION_ENABLED }}
+          INPUT_CI_RUN_ID: ${{ inputs.ci_run_id }}
+          INPUT_CI_RUN_ATTEMPT: ${{ inputs.ci_run_attempt }}
+          INPUT_ARTIFACT_ID: ${{ inputs.artifact_id }}
+          INPUT_ARTIFACT_DIGEST: ${{ inputs.artifact_digest }}
+          INPUT_PAYLOAD_SHA256: ${{ inputs.payload_sha256 }}
+        run: |
+          cat > "$RUNNER_TEMP/verify-release.py" <<'PY'
+          import base64, hashlib, io, json, os, re, subprocess, tarfile, zipfile
+          from pathlib import Path, PurePosixPath
+
+          REPO = 'lizhengyi3003/race2-fore-end'
+          WORKFLOW = '.github/workflows/ci.yml'
+
+          def require(ok, message):
+              if not ok:
+                  raise ValueError(message)
+
+          def sha(data):
+              return hashlib.sha256(data).hexdigest()
+
+          def canonical(value):
+              return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()
+
+          def api(path, binary=False):
+              result = subprocess.run(['gh', 'api', 'repos/' + REPO + '/' + path],
+                                      check=True, capture_output=True)
+              return result.stdout if binary else json.loads(result.stdout)
+
+          def hex_digest(value):
+              value = value.removeprefix('sha256:')
+              require(re.fullmatch('[a-f0-9]{64}', value), 'Invalid SHA-256')
+              return value
+
+          def checked_download(artifact, expected_digest):
+              require(not artifact['expired'], 'Expired artifact')
+              actual_digest = hex_digest(artifact.get('digest', ''))
+              require(actual_digest == hex_digest(expected_digest), 'Artifact digest identity mismatch')
+              data = api('actions/artifacts/' + str(artifact['id']) + '/zip', binary=True)
+              require(sha(data) == actual_digest, 'Downloaded ZIP digest mismatch')
+              return data
+
+          def release_files(zip_bytes):
+              with zipfile.ZipFile(io.BytesIO(zip_bytes)) as z:
+                  require(z.namelist() == ['release.tgz'], 'Unexpected artifact ZIP entries')
+                  require(z.getinfo('release.tgz').file_size < 100_000_000, 'Release archive too large')
+                  compressed = z.read('release.tgz')
+              files = {}
+              with tarfile.open(fileobj=io.BytesIO(compressed), mode='r:gz') as t:
+                  total = 0
+                  for member in t.getmembers():
+                      path = PurePosixPath(member.name)
+                      require(not path.is_absolute() and '..' not in path.parts and chr(92) not in member.name and path.as_posix() == member.name,
+                              'Unsafe archive path')
+                      require(member.isdir() or member.isfile(), 'Links/devices are forbidden')
+                      if member.isdir():
+                          require(member.name == 'payload' or member.name.startswith('payload/'), 'Unexpected directory')
+                          continue
+                      require(member.name == 'release-manifest.json' or member.name.startswith('payload/'),
+                              'Unexpected release path')
+                      total += member.size
+                      require(total < 200_000_000 and member.name not in files, 'Oversized or duplicate entry')
+                      files[member.name] = t.extractfile(member).read()
+              return files
+
+          def validate_payload(files, expected):
+              manifest = json.loads(files['release-manifest.json'])
+              for key, value in expected.items():
+                  require(str(manifest.get(key)) == str(value), 'Manifest identity mismatch: ' + key)
+              require(manifest.get('schema') == 1, 'Unknown manifest schema')
+              entries = [dict(path=k[8:], size=len(v), sha256=sha(v))
+                         for k, v in sorted(files.items()) if k.startswith('payload/')]
+              allowed_files = {'cloudflare/site-worker.js','package.json','package-lock.json','wrangler.json'}
+              require(all(e['path'] in allowed_files or e['path'].startswith('dist/') for e in entries),
+                      'Unexpected deployment file')
+              require(entries == manifest['files'], 'Payload file inventory mismatch')
+              require(sha(canonical(entries)) == manifest['payload_sha256'], 'Payload digest mismatch')
+              config = json.loads(files['payload/wrangler.json'])
+              require(config['name'] == 'race-fore-end' and
+                      config['account_id'] == 'd08d42f9b1e53cc1648cdc9c1eab5a0e', 'Wrong Worker/account')
+              require(config['vars'] == {'BACKEND_ORIGIN': 'https://assess-api.feichuan.ltd'}, 'Wrong production binding')
+              require(config['routes'] == [{'pattern': 'assess.feichuan.ltd', 'custom_domain': True}], 'Wrong production route')
+              require(config['main'] == 'cloudflare/site-worker.js' and config['assets']['directory'] == './dist',
+                      'Unexpected release entry paths')
+              require(config.get('workers_dev') is True and config.get('preview_urls') is True, 'Preview behavior drift')
+              require(manifest['production'] == dict(account_id=config['account_id'], worker=config['name'],
+                      backend=config['vars']['BACKEND_ORIGIN'], routes=config['routes']), 'Environment contract mismatch')
+              allowed = {'name','account_id','main','compatibility_date','compatibility_flags','assets',
+                         'workers_dev','preview_urls','vars','routes','observability'}
+              require(set(config) == allowed, 'Unexpected deployment config capabilities')
+              require(config['assets'] == dict(directory='./dist', binding='ASSETS',
+                      run_worker_first=['/api/*','/admin','/admin/*','/healthz'],
+                      not_found_handling='single-page-application'), 'Asset routing drift')
+              stamp = json.loads(files['payload/dist/release-stamp.json'])
+              for key in ['repository','source_sha','ci_run_id','ci_run_attempt','workflow_ref']:
+                  require(stamp.get(key) == manifest.get(key), 'Asset stamp identity mismatch')
+              asset_entries = [dict(e, path=e['path'][5:]) for e in entries
+                               if e['path'].startswith('dist/') and e['path'] != 'dist/release-stamp.json']
+              require(stamp['assets_sha256'] == sha(canonical(asset_entries)), 'Asset stamp content mismatch')
+              require(sha(files['payload/package-lock.json']) == next(e['sha256'] for e in entries
+                      if e['path'] == 'package-lock.json'), 'Tool lock mismatch')
+              return manifest
+
+          def validate_run(run, expected_sha, attempt):
+              require(run['repository']['full_name'] == REPO and run['head_repository']['full_name'] == REPO,
+                      'Foreign run repository')
+              require(run['path'] == WORKFLOW and run['event'] == 'push' and run['head_branch'] == 'main',
+                      'Not a trusted main-push CI run')
+              require(run['status'] == 'completed' and run['conclusion'] == 'success', 'CI did not succeed')
+              require(run['head_sha'] == expected_sha and str(run['run_attempt']) == str(attempt),
+                      'CI SHA/attempt mismatch')
+
+          def main():
+              event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
+              operation = os.environ.get('OPERATION', 'prepare')
+              require(operation in ['prepare','preview','production'], 'Unknown operation')
+              if os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch' and operation != 'prepare':
+                  gate = 'PREVIEW_PHASE_ENABLED' if operation == 'preview' else 'PRODUCTION_PHASE_ENABLED'
+                  require(os.environ.get(gate) == 'true', 'Cloud publication phase is not authorized')
+              auto = os.environ['GITHUB_EVENT_NAME'] == 'workflow_run'
+              upstream = event.get('workflow_run', {})
+              run_id = str(upstream.get('id', '')) if auto else os.environ.get('INPUT_CI_RUN_ID', '')
+              attempt = str(upstream.get('run_attempt', '')) if auto else os.environ.get('INPUT_CI_RUN_ATTEMPT', '')
+              require(run_id.isdecimal() and attempt.isdecimal(), 'Explicit numeric CI run/attempt required')
+              run = api('actions/runs/' + run_id + '/attempts/' + attempt)
+              expected_sha = upstream.get('head_sha') if auto else run['head_sha']
+              require(re.fullmatch('[a-f0-9]{40}', expected_sha or ''), 'Invalid source SHA')
+              validate_run(run, expected_sha, attempt)
+              require(api('commits/main')['sha'] == expected_sha, 'Superseded main revision')
+              artifact_name = 'race3-frontend-release-' + run_id + '-' + attempt
+              artifacts = api('actions/runs/' + run_id + '/artifacts?per_page=100')['artifacts']
+              matches = [a for a in artifacts if a['name'] == artifact_name]
+              require(len(matches) == 1, 'Expected exactly one immutable CI release')
+              artifact = matches[0]
+              require(str(artifact['workflow_run']['id']) == run_id and
+                      artifact['workflow_run']['head_sha'] == expected_sha, 'Artifact run/SHA mismatch')
+              expected_digest = artifact.get('digest', '') if auto else os.environ.get('INPUT_ARTIFACT_DIGEST', '')
+              if not auto:
+                  require(str(artifact['id']) == os.environ.get('INPUT_ARTIFACT_ID'), 'Wrong artifact ID')
+              files = release_files(checked_download(artifact, expected_digest))
+              expected = dict(repository=REPO, source_sha=expected_sha, ci_run_id=run_id, ci_run_attempt=attempt)
+              manifest = validate_payload(files, expected)
+              require(manifest['workflow_ref'] == REPO + '/' + WORKFLOW + '@refs/heads/main', 'Unexpected CI workflow ref')
+              if not auto:
+                  require(manifest['payload_sha256'] == os.environ.get('INPUT_PAYLOAD_SHA256'), 'Wrong requested payload')
+              out = Path(os.environ['RUNNER_TEMP']) / 'race3-verified'
+              out.mkdir(exist_ok=False)
+              for name, data in files.items():
+                  dest = out / name
+                  dest.parent.mkdir(parents=True, exist_ok=True)
+                  dest.write_bytes(data)
+              evidence = dict(**expected, artifact_id=str(artifact['id']), artifact_digest=hex_digest(expected_digest),
+                              payload_sha256=manifest['payload_sha256'])
+              (out / 'verified.json').write_bytes(canonical(evidence))
+              with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+                  for key, value in evidence.items():
+                      f.write(key + '=' + str(value) + '\n')
+                  f.write('verifier_b64=' + base64.b64encode(Path(__file__).read_bytes()).decode() + '\n')
+              print(json.dumps(evidence, sort_keys=True))
+
+          if __name__ == '__main__':
+              main()
+          PY
+          python "$RUNNER_TEMP/verify-release.py"
+  publish:
+    needs: verify
+    # Explicit phase gates stay unset until the owner approves preview/production resources.
+    # A main push only verifies a candidate; it never uploads to Cloudflare automatically.
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      ((inputs.operation == 'preview' && vars.RACE3_PREVIEW_ENABLED == 'true') ||
+       (inputs.operation == 'production' && vars.RACE3_PRODUCTION_ENABLED == 'true' && inputs.preview_reviewed))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment:
-      name: production
-      url: https://intellicoretech.cn
+      name: ${{ inputs.operation == 'production' && 'production' || 'race3-preview' }}
+      url: ${{ inputs.operation == 'production' && 'https://assess.feichuan.ltd' || vars.RACE3_PREVIEW_URL }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+      - name: Reverify immutable release on the publication runner
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OPERATION: ${{ inputs.operation || 'prepare' }}
+          PREVIEW_PHASE_ENABLED: ${{ vars.RACE3_PREVIEW_ENABLED }}
+          PRODUCTION_PHASE_ENABLED: ${{ vars.RACE3_PRODUCTION_ENABLED }}
+          INPUT_CI_RUN_ID: ${{ inputs.ci_run_id }}
+          INPUT_CI_RUN_ATTEMPT: ${{ inputs.ci_run_attempt }}
+          INPUT_ARTIFACT_ID: ${{ inputs.artifact_id }}
+          INPUT_ARTIFACT_DIGEST: ${{ inputs.artifact_digest }}
+          INPUT_PAYLOAD_SHA256: ${{ inputs.payload_sha256 }}
+          VERIFIER_B64: ${{ needs.verify.outputs.verifier_b64 }}
+        run: |
+          python - <<'PY'
+          import base64, os
+          from pathlib import Path
+          p = Path(os.environ['RUNNER_TEMP']) / 'verify-release.py'
+          p.write_bytes(base64.b64decode(os.environ['VERIFIER_B64'], validate=True))
+          PY
+          python "$RUNNER_TEMP/verify-release.py"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '24'
-          cache: npm
-      - run: npm ci
-      - run: npm run build
-      - run: |
-          latest=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq '.sha')
-          if [ "$latest" != "$REVISION" ]; then
-            echo 'Skipping superseded revision'
-            exit 0
-          fi
-          npx wrangler deploy
+      - name: Install the archived locked deployment toolchain (no application rebuild)
+        working-directory: ${{ runner.temp }}/race3-verified/payload
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Publish only after an explicitly authorized phase
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          REVISION: ${{ github.event.workflow_run.head_sha }}
+          OPERATION: ${{ inputs.operation }}
+          PREVIEW_WORKER_NAME: ${{ vars.RACE3_PREVIEW_WORKER_NAME }}
+          PREVIEW_BACKEND_ORIGIN: ${{ vars.RACE3_PREVIEW_BACKEND_ORIGIN }}
+          PREVIEW_URL: ${{ vars.RACE3_PREVIEW_URL }}
+          PREVIEW_RECEIPT_ID: ${{ inputs.preview_receipt_id }}
+          PREVIEW_RECEIPT_DIGEST: ${{ inputs.preview_receipt_digest }}
+          PREVIEW_REVIEWED: ${{ inputs.preview_reviewed }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          python - <<'PY'
+          import copy, hashlib, io, json, os, re, subprocess, urllib.request, zipfile
+          from pathlib import Path
+          from urllib.parse import urlparse, quote
+
+          ROOT = Path(os.environ['RUNNER_TEMP']) / 'race3-verified'
+          PAYLOAD = ROOT / 'payload'
+          EVIDENCE = json.loads((ROOT / 'verified.json').read_text())
+          CONFIG = json.loads((PAYLOAD / 'wrangler.json').read_text())
+          RECEIPTS = Path(os.environ['RUNNER_TEMP']) / 'race3-receipt'
+          RECEIPTS.mkdir()
+          OPERATION = os.environ['OPERATION']
+          REPO = 'lizhengyi3003/race2-fore-end'
+
+          def require(ok, msg):
+              if not ok:
+                  raise ValueError(msg)
+
+          def github(path, binary=False):
+              r = subprocess.run(['gh','api','repos/' + REPO + '/' + path], check=True, capture_output=True)
+              return r.stdout if binary else json.loads(r.stdout)
+
+          def cf(path):
+              request = urllib.request.Request('https://api.cloudflare.com/client/v4' + path,
+                          headers={'Authorization':'Bearer ' + os.environ['CLOUDFLARE_API_TOKEN']})
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  data = json.load(response)
+              require(data['success'], 'Cloudflare read failed')
+              return data['result']
+
+          def origin(value):
+              u = urlparse(value)
+              require(u.scheme == 'https' and u.hostname and not u.username and not u.password and
+                      u.path in ['', '/'] and not u.query and not u.fragment, 'Invalid approved origin')
+              return value.rstrip('/')
+
+          def environment_config(config, operation, worker, backend):
+              value = copy.deepcopy(config)
+              if operation == 'preview':
+                  require(re.fullmatch('race-fore-end-preview(?:-[a-z0-9-]+)?', worker or '') and len(worker) <= 63,
+                          'Explicit isolated preview Worker required')
+                  require(origin(backend) not in {config['vars']['BACKEND_ORIGIN'], 'https://backend.intellicoretech.cn'},
+                          'Preview cannot use production backend')
+                  value['name'] = worker
+                  value['vars']['BACKEND_ORIGIN'] = origin(backend)
+                  value['routes'] = []
+              else:
+                  require(operation == 'production', 'Unknown publish operation')
+              # Only these three paths may differ; payload files and browser build are unchanged.
+              normalized = copy.deepcopy(value)
+              normalized['name'] = config['name']
+              normalized['vars']['BACKEND_ORIGIN'] = config['vars']['BACKEND_ORIGIN']
+              normalized['routes'] = config['routes']
+              require(normalized == config, 'Unapproved environment difference')
+              return value
+
+          def verify_preview_receipt():
+              aid = os.environ.get('PREVIEW_RECEIPT_ID', '')
+              require(aid.isdecimal(), 'Production requires a fixed preview receipt artifact ID')
+              expected = os.environ.get('PREVIEW_RECEIPT_DIGEST', '').removeprefix('sha256:')
+              require(re.fullmatch('[a-f0-9]{64}', expected or ''), 'Preview receipt digest required')
+              artifact = github('actions/artifacts/' + aid)
+              require(not artifact['expired'] and artifact.get('digest') == 'sha256:' + expected, 'Preview receipt identity mismatch')
+              run = github('actions/runs/' + str(artifact['workflow_run']['id']))
+              require(run['path'] == '.github/workflows/deploy.yml' and run['event'] == 'workflow_dispatch' and
+                      run['head_branch'] == 'main' and run['head_sha'] == EVIDENCE['source_sha'] and
+                      run['conclusion'] == 'success' and run['repository']['full_name'] == REPO,
+                      'Preview was not produced by the trusted publication workflow')
+              require(artifact['name'] == 'race3-publish-preview-' + str(run['id']) + '-' + str(run['run_attempt']),
+                      'Unexpected preview receipt name/attempt')
+              data = github('actions/artifacts/' + aid + '/zip', binary=True)
+              require(hashlib.sha256(data).hexdigest() == expected, 'Preview receipt ZIP corrupted')
+              with zipfile.ZipFile(io.BytesIO(data)) as z:
+                  info = z.getinfo('receipt.json')
+                  require(info.file_size < 1_000_000, 'Preview receipt too large')
+                  receipt = json.loads(z.read(info))
+              require(receipt['operation'] == 'preview' and receipt['status'] == 'success', 'Preview did not succeed')
+              require(receipt['release'] == EVIDENCE, 'Preview used a different release')
+              require(receipt['checks'] == ['exact-version','bindings','active-deployment','static-stamp','frontend-health'],
+                      'Required preview checks missing')
+              require(os.environ.get('PREVIEW_REVIEWED') == 'true', 'Explicit preview review required')
+              return dict(artifact_id=aid, artifact_digest=expected, version_id=receipt['version_id'],
+                          scope='static/health/control-plane; backend E2E remains a separate approval item')
+
+          def main():
+              require(github('commits/main')['sha'] == EVIDENCE['source_sha'], 'Main advanced before publication')
+              config = environment_config(CONFIG, OPERATION, os.environ.get('PREVIEW_WORKER_NAME',''),
+                                          os.environ.get('PREVIEW_BACKEND_ORIGIN',''))
+              receipt = dict(schema=1, operation=OPERATION, status='started', release=EVIDENCE, checks=[],
+                             deploy_run_id=os.environ['GITHUB_RUN_ID'], deploy_run_attempt=os.environ['GITHUB_RUN_ATTEMPT'],
+                             worker=config['name'], version_id=None, deployment_id=None,
+                             rollback_contract='Retain prior version + immutable release + bindings/routes snapshot; no automatic rollback or data restore')
+              if OPERATION == 'production':
+                  receipt['reviewed_preview'] = verify_preview_receipt()
+              else:
+                  url = origin(os.environ.get('PREVIEW_URL',''))
+                  host = urlparse(url).hostname
+                  require(host.startswith(config['name'] + '.') and host.endswith('.workers.dev'), 'Unexpected approved preview URL')
+              base = '/accounts/' + config['account_id'] + '/workers'
+              script = base + '/scripts/' + config['name']
+              # GET must succeed: this workflow cannot silently create an unapproved preview resource.
+              settings = cf(script + '/settings')
+              prior = cf(script + '/deployments')
+              safe_prior = [{k:d.get(k) for k in ['id','source','versions','created_on']}
+                            for d in prior.get('deployments',[])]
+              receipt['before'] = dict(deployments=safe_prior,
+                      domains=cf(base + '/domains?service=' + quote(config['name'])),
+                      subdomain=cf(script + '/subdomain'),
+                      settings={k:settings.get(k) for k in ['compatibility_date','compatibility_flags','observability']},
+                      bindings=[{k:b[k] for k in ['name','type'] if k in b} |
+                                ({'text':b['text']} if b.get('name') == 'BACKEND_ORIGIN' else {})
+                                for b in settings.get('bindings',[])])
+              (RECEIPTS / 'receipt.json').write_text(json.dumps(receipt, indent=2))
+              envfile = PAYLOAD / 'publish.json'
+              envfile.write_text(json.dumps(config))
+              output = ROOT / 'wrangler-output.jsonl'
+              env = dict(os.environ, WRANGLER_OUTPUT_FILE_PATH=str(output), WRANGLER_SEND_METRICS='false')
+              message = 'ci=' + EVIDENCE['ci_run_id'] + ';artifact=' + EVIDENCE['artifact_id'] + ';payload=' + EVIDENCE['payload_sha256']
+              import runpy
+              verifier = runpy.run_path(str(Path(os.environ['RUNNER_TEMP'])/'verify-release.py'))
+              manifest = json.loads((ROOT/'release-manifest.json').read_text())
+              current = {'release-manifest.json':(ROOT/'release-manifest.json').read_bytes()}
+              current.update({'payload/'+e['path']:(PAYLOAD/e['path']).read_bytes() for e in manifest['files']})
+              verifier['validate_payload'](current, {k:EVIDENCE[k] for k in
+                              ['repository','source_sha','ci_run_id','ci_run_attempt']})
+              require(json.loads((PAYLOAD/'node_modules/wrangler/package.json').read_text())['version'] ==
+                      manifest['toolchain']['wrangler'], 'Deployment toolchain version changed')
+              result = subprocess.run(['node','node_modules/wrangler/bin/wrangler.js','deploy',
+                              '--config',str(envfile),'--no-bundle','--tag','git-' + EVIDENCE['source_sha'],
+                              '--message',message], cwd=PAYLOAD, env=env)
+              try:
+                  require(result.returncode == 0, 'Wrangler failed; partial writes may exist, no retry/rollback performed')
+                  records = [json.loads(line) for line in output.read_text().splitlines() if line.strip()]
+                  matches = [r for r in records if r.get('type') == 'deploy' and r.get('worker_name') == config['name']]
+                  require(len(matches) == 1, 'Missing/ambiguous exact upload result; never infer newest version')
+                  version = matches[0]['version_id']
+                  require(re.fullmatch('[a-f0-9-]{36}', version or ''), 'Invalid provider version ID')
+                  receipt['version_id'] = version
+                  detail = cf(script + '/versions/' + version)
+                  require(detail['annotations'].get('workers/tag') == 'git-' + EVIDENCE['source_sha'] and
+                          detail['annotations'].get('workers/message') == message, 'Version provenance mismatch')
+                  receipt['checks'].append('exact-version')
+                  bindings = detail['resources']['bindings']
+                  require(next(b['text'] for b in bindings if b['name'] == 'BACKEND_ORIGIN') == config['vars']['BACKEND_ORIGIN'],
+                          'Uploaded binding mismatch')
+                  receipt['checks'].append('bindings')
+                  deployments = cf(script + '/deployments')['deployments']
+                  require(deployments and deployments[0]['versions'] == [{'version_id':version,'percentage':100}],
+                          'Active deployment differs from exact upload')
+                  receipt['deployment_id'] = deployments[0]['id']
+                  receipt['script_etag'] = detail['resources']['script']['etag']
+                  receipt['checks'].append('active-deployment')
+                  receipt['after_domains'] = cf(base + '/domains?service=' + quote(config['name']))
+                  if OPERATION == 'preview':
+                      for path, expected in [('/release-stamp.json',json.loads((PAYLOAD/'dist/release-stamp.json').read_text())),
+                                             ('/healthz',{'status':'ok','service':'race3-frontend'})]:
+                          with urllib.request.urlopen(url + path, timeout=20) as response:
+                              require(json.load(response) == expected, 'Preview static/health response mismatch')
+                      receipt['checks'] += ['static-stamp','frontend-health']
+                  else:
+                      require(any(d['hostname']=='assess.feichuan.ltd' and d['service']=='race-fore-end' and d['enabled']
+                                  for d in receipt['after_domains']), 'Production custom domain mismatch')
+                  receipt['status'] = 'success'
+              except Exception:
+                  receipt['status'] = 'failed-needs-review'
+                  raise
+              finally:
+                  (RECEIPTS / 'receipt.json').write_text(json.dumps(receipt, indent=2))
+
+          if __name__ == '__main__':
+              main()
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: race3-publish-${{ inputs.operation }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/race3-receipt/receipt.json
+          if-no-files-found: warn
+          retention-days: 30
+          overwrite: false

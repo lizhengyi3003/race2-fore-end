@@ -12,10 +12,10 @@
     "not_found_handling": "single-page-application"
   },
   "workers_dev": true,
-  "vars": { "BACKEND_ORIGIN": "https://backend.intellicoretech.cn" },
+  "preview_urls": true,
+  "vars": { "BACKEND_ORIGIN": "https://assess-api.feichuan.ltd" },
   "routes": [
-    { "pattern": "intellicoretech.cn", "custom_domain": true },
-    { "pattern": "api.intellicoretech.cn/*", "zone_name": "intellicoretech.cn" }
+    { "pattern": "assess.feichuan.ltd", "custom_domain": true }
   ],
   "observability": {
     "enabled": true,
