@@ -12,7 +12,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -20,8 +20,102 @@ jobs:
           node-version: '24'
           cache: npm
       - run: npm ci
-      - run: npm audit --omit=dev --audit-level=high
+      - run: npm audit --audit-level=high
       - run: npm run lint
       - run: npm run test:worker
       - run: npm run build
-      - run: npx wrangler deploy --dry-run
+      - run: npx --no-install wrangler deploy --dry-run
+        env:
+          WRANGLER_SEND_METRICS: 'false'
+      - name: Prepare content-addressed release
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib, json, os, re, shutil, subprocess, tarfile
+          from pathlib import Path
+
+          def digest(data):
+              return hashlib.sha256(data).hexdigest()
+
+          def canonical(value):
+              return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()
+
+          def inventory(root):
+              result = []
+              for p in sorted(root.rglob('*'), key=lambda value: value.relative_to(root).as_posix()):
+                  if p.is_symlink():
+                      raise ValueError('Symlinks are not release inputs')
+                  if p.is_file():
+                      result.append(dict(path=p.relative_to(root).as_posix(), size=p.stat().st_size,
+                                         sha256=digest(p.read_bytes())))
+              return result
+
+          def prepare(root, output, identity):
+              if identity['repository'] != 'lizhengyi3003/race2-fore-end':
+                  raise ValueError('Unexpected repository')
+              config = json.loads((root / 'wrangler.jsonc').read_text())
+              payload = output / 'payload'
+              payload.mkdir(parents=True, exist_ok=False)
+              shutil.copytree(root / 'dist', payload / 'dist')
+              if (payload / 'dist/release-stamp.json').exists():
+                  raise ValueError('A source asset cannot supply the generated stamp')
+              # The asset hash excludes only the generated stamp, avoiding a circular hash.
+              assets = inventory(payload / 'dist')
+              stamp = dict(schema=1, **identity, assets_sha256=digest(canonical(assets)))
+              (payload / 'dist/release-stamp.json').write_bytes(canonical(stamp))
+              # This standalone module has no imports. Archive the exact source tested by test:worker.
+              worker = root / 'cloudflare/site-worker.js'
+              if re.search(r'\bimport\b', worker.read_text()):
+                  raise ValueError('Worker module dependencies require an explicitly packaged bundle')
+              (payload / 'cloudflare').mkdir()
+              shutil.copyfile(worker, payload / 'cloudflare/site-worker.js')
+              for name in ['package.json', 'package-lock.json']:
+                  shutil.copyfile(root / name, payload / name)
+              config.pop('$schema', None)
+              config['main'] = 'cloudflare/site-worker.js'
+              config['assets']['directory'] = './dist'
+              (payload / 'wrangler.json').write_bytes(canonical(config))
+              files = inventory(payload)
+              manifest = dict(schema=1, **identity, files=files,
+                              payload_sha256=digest(canonical(files)),
+                              source_config_sha256=digest((root / 'wrangler.jsonc').read_bytes()),
+                              toolchain=dict(node=subprocess.check_output(['node', '--version'], text=True).strip(),
+                                             npm=subprocess.check_output(['npm', '--version'], text=True,
+                                                                         shell=os.name == 'nt').strip(),
+                                             wrangler=json.loads((root / 'node_modules/wrangler/package.json').read_text())['version']),
+                              production=dict(account_id=config['account_id'], worker=config['name'],
+                                              backend=config['vars']['BACKEND_ORIGIN'], routes=config['routes']))
+              (output / 'release-manifest.json').write_bytes(canonical(manifest))
+              with tarfile.open(output / 'release.tgz', 'w:gz') as archive:
+                  archive.add(payload, arcname='payload', recursive=True)
+                  archive.add(output / 'release-manifest.json', arcname='release-manifest.json')
+              return manifest
+
+          if __name__ == '__main__':
+              root = Path.cwd()
+              sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+              subprocess.run(['git', 'diff', '--exit-code', '--quiet'], check=True)
+              subprocess.run(['git', 'diff', '--cached', '--exit-code', '--quiet'], check=True)
+              if sha != os.environ['GITHUB_SHA']:
+                  raise ValueError('Checkout does not match the CI event')
+              identity = dict(repository=os.environ['GITHUB_REPOSITORY'], source_sha=sha,
+                              ci_run_id=str(os.environ['GITHUB_RUN_ID']),
+                              ci_run_attempt=str(os.environ['GITHUB_RUN_ATTEMPT']),
+                              workflow_ref=os.environ['GITHUB_WORKFLOW_REF'])
+              manifest = prepare(root, Path(os.environ['RUNNER_TEMP']) / 'race3-release', identity)
+              print('Prepared immutable payload', manifest['payload_sha256'])
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        id: release
+        with:
+          name: race3-frontend-release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/race3-release/release.tgz
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: false
+      - name: Record immutable artifact identity
+        env:
+          ARTIFACT_ID: ${{ steps.release.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.release.outputs.artifact-digest }}
+        run: |
+          printf 'Release artifact ID: %s\nArchive SHA-256: %s\n' "$ARTIFACT_ID" "$ARTIFACT_DIGEST" >> "$GITHUB_STEP_SUMMARY"

@@ -1,6 +1,6 @@
 # 涉农信贷风控系统 · 竞赛前端（fore-end）
 
-> 2026-11-10 生产部署：源仓库为 race2-fore-end，静态资源和 API 网关由 race-fore-end Worker 托管；所有域名统一使用同域 `/api/v1`。当前部署与 CI 配置以 [cloudflare/DEPLOYMENT.md](cloudflare/DEPLOYMENT.md) 和 wrangler.jsonc 为准，文末旧网关与 dev 分流架构仅供历史参考。
+> 发布目标：`assess.feichuan.ltd`，由 `race-fore-end` Worker 承载静态资源与同源 API 网关。`main` 的 CI 仅准备候选，不自动上线；预览和生产提升须另行授权。此说明描述仓库合同，不证明线上已更新。详见 [部署手册](cloudflare/DEPLOYMENT.md)。
 
 > "挑战杯"全国大学生课外学术科技作品竞赛
 > 面向用户的演示前端：数据录入 → 信用评估 → 结果展示，配套数据看板与团队介绍
@@ -29,7 +29,7 @@ Vue 3.5（`<script setup>` SFC）+ TypeScript 6 + Vite 8 + Element Plus + Pinia 
 fore-end/
 ├── src/
 │   ├── api/          # 接口封装（auth / captcha / risk / indicator / dashboard / index）
-│   │   └── index.ts  # axios 实例：自动分流、JWT、信封解包、401 统一处理
+│   │   └── index.ts  # axios 实例：API 基址、JWT、响应解包、401 统一处理
 │   ├── components/   # 动态字段、混合经营占比、风险弹窗、数据透明度与图表组件
 │   ├── layouts/      # 应用布局（AppLayout：侧边栏 + 抽屉 + 顶栏）
 │   ├── router/       # 路由（懒加载 + chunk 失效自动刷新 + 登录守卫 + 导航菜单 NAV_MENUS）
@@ -59,7 +59,7 @@ npm run dev        # http://localhost:5175，/api 代理到 localhost:18001
 | 文件 | 值 | 说明 |
 |---|---|---|
 | `.env.development` | `VITE_API_BASE_URL=/api/v1` | 开发走 Vite 代理（vite.config.ts 默认代理到 :18001，可通过 VITE_DEV_PROXY 覆盖） |
-| `.env.production` | （已注释） | 生产**按域名运行时分流**：`src/api/index.ts` 依据 `hostname` 自动选择主站 `/api/v1` 或 dev 预览 `/dev/api/v1`，无需环境变量 |
+| `.env.production` | （可选） | 生产默认请求同域 `/api/v1`。需要使用其他 API 地址时，在构建前设置 `VITE_API_BASE_URL` |
 
 ## 与后端契约
 
@@ -99,26 +99,30 @@ npm run format:check  # prettier --check
 npm run build         # vue-tsc + vite 构建验证
 ```
 
-## 部署架构
+## 部署架构与发布
 
-前端通过 **Cloudflare Workers** 部署（非 Pages），推送到 `main` 分支自动构建上线。
+仓库目标是一个 Cloudflare Worker（非 Pages）；本分支整合尚未合并、预览或上线。
 
 ```mermaid
 flowchart LR
-    U[浏览器] --> F["前端 Worker race-fore-end<br/>intellicoretech.cn"]
-    F --> G["API 网关 Worker intellicore-worker<br/>api.intellicoretech.cn"]
-    G --> T["Cloudflare Tunnel<br/>race-backend-tunnel"]
-    T --> B["后端 FastAPI<br/>8.156.70.151:8000"]
+    U[浏览器] --> F["前端 Worker race-fore-end<br/>assess.feichuan.ltd"]
+    F -->|同源 API 与管理端| T["Cloudflare Tunnel<br/>assess-api.feichuan.ltd"]
+    T --> B["FastAPI<br/>127.0.0.1:8000"]
 ```
 
-- 前端静态站：Worker `race-fore-end`，自定义域名 `intellicoretech.cn`，git 集成自动部署
-- API 网关：Worker `intellicore-worker`，路由 `api.intellicoretech.cn/*`，将请求代理到 `backend.intellicoretech.cn`
-- 后端隧道：`race-backend-tunnel`（backend.intellicoretech.cn → 后端 :8000）
-- 网关源码存档：`cloudflare/intellicore-worker/`（worker.js / metadata.json / wrangler.jsonc）
+- 浏览器默认访问同源 `/api/v1`。Worker 将 `/api/*`、`/admin`、`/admin/*` 转发至 `https://assess-api.feichuan.ltd`；API 与健康响应不缓存。
+- `Frontend CI` 对一次构建的实际静态文件和 Worker 输入生成 `release-stamp.json`、manifest、逐文件哈希和不可变制品。来源包含完整 source SHA、CI run/attempt、workflow ref；PR 或 feature CI 的制品不能用于生产。
+- `main` CI 成功后只校验候选，不自动上传。另获阶段授权后，由 `Deploy Cloudflare` 人工选择精确 run/attempt/artifact ID/archive digest/payload digest，先检查隔离预览回执，再提升同一 payload 到生产，不重新构建。
+- 生产关闭版本预览 URL（`preview_urls: false`）；独立预览仅为源码合同，需要预先批准的独立 Worker、隔离后端和明确 URL。本分支不会创建该资源。
+- 健康接口 `/healthz` 返回 `WORKER_VERSION` 绑定中的 `git-<完整 SHA>`，禁用缓存；请求参数不能提供 revision。健康成功不能代替后端业务验收。
+- `npm run deploy` 会拒绝本地重建上传，避免旁路常规发布合同；`npm run build` / `npm run preview` 仍可用于本地检查。云管理员的外部权限不能由 YAML 或 npm 脚本隔离。
+- 保留旧 provider 版本、不可变制品和绑定/域名快照作为回退材料。旧制品重放受 current-main 校验限制；实际回切或主线回退需要另行批准，数据库和外部资源不随代码恢复。
+- 旧 `cloudflare/intellicore-worker/` 目录仅保留历史源码，不是当前目标入口。
 
-### 本地部署步骤（若需手动）
+精确输入、阶段 gate、预览验收与回滚边界见 [部署手册](cloudflare/DEPLOYMENT.md)。
 
-1. `npm run build` 生成 `dist`
-2. 上传到 `race-fore-end` Worker（静态资源 Worker，或用 wrangler `[assets]`）
-3. 默认按域名自动选择生产或预览 API；如需覆盖，再配置 `.env.production` 中的 `VITE_API_BASE_URL`
-4. 部署后访问 https://intellicoretech.cn
+## 许可证与源码
+
+本仓库的项目自有代码按 [GNU Affero General Public License v3.0 only](LICENSE) 发布（`AGPL-3.0-only`）。第三方依赖和资料沿用各自的许可条款。
+
+对应源码、构建配置和部署说明见 [GitHub 仓库](https://github.com/lizhengyi3003/race2-fore-end)。
