@@ -42,3 +42,30 @@ test('preserves SSE response bodies and content type', async () => {
     assert.equal(await response.text(), 'data: {"state":"running"}\n\n')
   } finally { globalThis.fetch = original }
 })
+
+test('health exposes the deployed Worker version tag and is never cached', async () => {
+  const revision = 'git-' + 'a'.repeat(40)
+  const response = await worker.fetch(new Request('https://site.test/healthz?revision=untrusted'), {
+    WORKER_VERSION: { tag: revision },
+  })
+  assert.equal(response.headers.get('Cache-Control'), 'no-store')
+  assert.deepEqual(await response.json(), { status: 'ok', service: 'race3-frontend', revision })
+  const local = await worker.fetch(new Request('https://site.test/healthz'), {})
+  assert.equal((await local.json()).revision, null)
+})
+
+test('health never contacts assets or upstream and ignores a forged revision query', async () => {
+  const original = globalThis.fetch
+  globalThis.fetch = async () => assert.fail('health must not contact upstream')
+  try {
+    const response = await worker.fetch(new Request('https://site.test/healthz?revision=git-forged'), {
+      WORKER_VERSION: { tag: 'git-' + 'b'.repeat(40) },
+      ASSETS: { fetch: async () => assert.fail('health must not contact assets') },
+    })
+    assert.equal(response.status, 200)
+    assert.equal(response.headers.get('Cache-Control'), 'no-store')
+    assert.deepEqual(await response.json(), {
+      status: 'ok', service: 'race3-frontend', revision: 'git-' + 'b'.repeat(40),
+    })
+  } finally { globalThis.fetch = original }
+})
