@@ -280,7 +280,7 @@ jobs:
           WRANGLER_SEND_METRICS: 'false'
         run: |
           python - <<'PY'
-          import copy, hashlib, io, json, os, re, subprocess, urllib.request, zipfile
+          import copy, hashlib, io, ipaddress, json, os, re, subprocess, urllib.request, zipfile
           from pathlib import Path
           from urllib.parse import urlparse, quote
 
@@ -310,20 +310,34 @@ jobs:
               return data['result']
 
           def origin(value):
+              require(isinstance(value, str) and not re.search(r'[\x00-\x20\x7f\\?#]', value),
+                      'Invalid approved origin')
               u = urlparse(value)
-              require(u.scheme == 'https' and u.hostname and not u.username and not u.password and
-                      u.path in ['', '/'] and not u.query and not u.fragment, 'Invalid approved origin')
-              return value.rstrip('/')
+              require(u.scheme.lower() == 'https' and u.hostname and u.username is None and u.password is None and
+                      u.path in ['', '/'] and not u.params and not u.query and not u.fragment, 'Invalid approved origin')
+              authority = re.fullmatch(r'(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+)(?::([0-9]+))?', u.netloc)
+              require(authority is not None, 'Invalid approved origin authority')
+              host = u.hostname.lower()
+              if ':' in host:
+                  host = '[' + ipaddress.IPv6Address(host).compressed + ']'
+              else:
+                  require(len(host) <= 253 and all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label)
+                          for label in host.split('.')), 'Invalid approved origin hostname')
+              port = u.port if u.port is not None else 443
+              require(1 <= port <= 65535, 'Invalid approved origin port')
+              return 'https://' + host + (':' + str(port) if port != 443 else '')
 
           def environment_config(config, operation, worker, backend):
               value = copy.deepcopy(config)
               if operation == 'preview':
                   require(re.fullmatch('race-fore-end-preview(?:-[a-z0-9-]+)?', worker or '') and len(worker) <= 63,
                           'Explicit isolated preview Worker required')
-                  require(origin(backend) not in {config['vars']['BACKEND_ORIGIN'], 'https://backend.intellicoretech.cn'},
+                  backend = origin(backend)
+                  production_origins = {origin(config['vars']['BACKEND_ORIGIN']), origin('https://backend.intellicoretech.cn')}
+                  require(backend not in production_origins,
                           'Preview cannot use production backend')
                   value['name'] = worker
-                  value['vars']['BACKEND_ORIGIN'] = origin(backend)
+                  value['vars']['BACKEND_ORIGIN'] = backend
                   value['routes'] = []
               else:
                   require(operation == 'production', 'Unknown publish operation')
@@ -334,6 +348,17 @@ jobs:
               normalized['routes'] = config['routes']
               require(normalized == config, 'Unapproved environment difference')
               return value
+
+          def release_provenance(evidence, manifest):
+              for key in ['repository','source_sha','ci_run_id','ci_run_attempt','payload_sha256']:
+                  require(manifest.get(key) == evidence.get(key), 'Provenance manifest identity mismatch: ' + key)
+              def canonical(value):
+                  return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()
+              commitment = dict(schema=1, release=copy.deepcopy(evidence),
+                                manifest_sha256=hashlib.sha256(canonical(manifest)).hexdigest())
+              message = 'race3:v1:sha256:' + hashlib.sha256(canonical(commitment)).hexdigest()
+              require(len(message.encode('utf-8')) <= 100, 'Provider provenance commitment too long')
+              return dict(**commitment, provider_message=message)
 
           def verify_preview_receipt():
               aid = os.environ.get('PREVIEW_RECEIPT_ID', '')
@@ -357,6 +382,9 @@ jobs:
                   receipt = json.loads(z.read(info))
               require(receipt['operation'] == 'preview' and receipt['status'] == 'success', 'Preview did not succeed')
               require(receipt['release'] == EVIDENCE, 'Preview used a different release')
+              manifest = json.loads((ROOT/'release-manifest.json').read_text())
+              require(receipt.get('provenance') == release_provenance(EVIDENCE, manifest),
+                      'Preview provenance commitment mismatch')
               require(receipt['checks'] == ['exact-version','bindings','active-deployment','preview-policy','static-stamp','frontend-health'],
                       'Required preview checks missing')
               require(os.environ.get('PREVIEW_REVIEWED') == 'true', 'Explicit preview review required')
@@ -396,7 +424,6 @@ jobs:
               envfile.write_text(json.dumps(config))
               output = ROOT / 'wrangler-output.jsonl'
               env = dict(os.environ, WRANGLER_OUTPUT_FILE_PATH=str(output), WRANGLER_SEND_METRICS='false')
-              message = 'ci=' + EVIDENCE['ci_run_id'] + ';artifact=' + EVIDENCE['artifact_id'] + ';payload=' + EVIDENCE['payload_sha256']
               import runpy
               verifier = runpy.run_path(str(Path(os.environ['RUNNER_TEMP'])/'verify-release.py'))
               manifest = json.loads((ROOT/'release-manifest.json').read_text())
@@ -406,6 +433,9 @@ jobs:
                               ['repository','source_sha','ci_run_id','ci_run_attempt']})
               require(json.loads((PAYLOAD/'node_modules/wrangler/package.json').read_text())['version'] ==
                       manifest['toolchain']['wrangler'], 'Deployment toolchain version changed')
+              receipt['provenance'] = release_provenance(EVIDENCE, manifest)
+              message = receipt['provenance']['provider_message']
+              (RECEIPTS / 'receipt.json').write_text(json.dumps(receipt, indent=2))
               result = subprocess.run(['node','node_modules/wrangler/bin/wrangler.js','deploy',
                               '--config',str(envfile),'--no-bundle','--tag','git-' + EVIDENCE['source_sha'],
                               '--message',message], cwd=PAYLOAD, env=env)
@@ -448,7 +478,8 @@ jobs:
                                   require(response.headers.get('Cache-Control') == 'no-store', 'Cacheable preview health response')
                       receipt['checks'] += ['static-stamp','frontend-health']
                   else:
-                      require(any(d['hostname']=='assess.feichuan.ltd' and d['service']=='race-fore-end' and d['enabled']
+                      require(any(d.get('hostname')=='assess.feichuan.ltd' and d.get('service')=='race-fore-end' and
+                                  d.get('environment')=='production'
                                   for d in receipt['after_domains']), 'Production custom domain mismatch')
                   receipt['status'] = 'success'
               except Exception:
