@@ -1,3 +1,6 @@
+> **版本定位：当前维护仓库。** 文档中的 `race3` 是本地工作区名称，GitHub 仓库沿用 `race2-*`。
+> 线上入口为 `assess.feichuan.ltd`；Cloudflare Worker 沿用 `race-fore-end` 名称，不能根据 Worker 名称推断它由旧仓库发布。2026-12-12 盘点未取得线上静态资产对应的源码 SHA，当前 main 不等同于已部署版本。
+
 # 涉农信贷风控系统 · 竞赛前端（fore-end）
 
 > 2026-11-10 生产部署：源仓库为 race2-fore-end，静态资源和 API 网关由 race-fore-end Worker 托管；所有域名统一使用同域 `/api/v1`。当前部署与 CI 配置以 [cloudflare/DEPLOYMENT.md](cloudflare/DEPLOYMENT.md) 和 wrangler.jsonc 为准，文末旧网关与 dev 分流架构仅供历史参考。
