@@ -2,6 +2,11 @@ name: Frontend CI
 on:
   push:
     branches: [main, dev]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - '.github/dependabot.yml'
+      - '.github/workflows/dependency-maintenance.yml'
   pull_request:
   workflow_dispatch:
 permissions:
