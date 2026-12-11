@@ -25,7 +25,7 @@
     "npm": ">=10"
   },
   "scripts": {
-    "test:worker": "node --test cloudflare/site-worker.test.js",
+    "test:worker": "node --test cloudflare/site-worker.test.js cloudflare/deploy-config.test.mjs",
     "deploy": "npm run build && wrangler deploy",
     "dev": "vite",
     "build": "vue-tsc -b && vite build",

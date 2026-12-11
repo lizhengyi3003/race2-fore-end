@@ -17,7 +17,7 @@ jobs:
     timeout-minutes: 15
     environment:
       name: production
-      url: https://intellicoretech.cn
+      url: https://assess.feichuan.ltd
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -28,13 +28,23 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
+      - name: Validate the production destination before any upload
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFileSync } from 'node:fs'
+          import assert from 'node:assert/strict'
+          const config = JSON.parse(readFileSync('wrangler.jsonc', 'utf8'))
+          assert.equal(config.name, 'race-fore-end')
+          assert.equal(config.vars.BACKEND_ORIGIN, 'https://assess-api.feichuan.ltd')
+          assert.deepEqual(config.routes, [{ pattern: 'assess.feichuan.ltd', custom_domain: true }])
+          NODE
       - run: |
           latest=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq '.sha')
           if [ "$latest" != "$REVISION" ]; then
             echo 'Skipping superseded revision'
             exit 0
           fi
-          npx wrangler deploy
+          npx wrangler deploy --tag "$REVISION" --message "GitHub source $REVISION"
         env:
           GH_TOKEN: ${{ github.token }}
           REVISION: ${{ github.event.workflow_run.head_sha }}
