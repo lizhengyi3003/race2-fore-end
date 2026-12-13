@@ -12,6 +12,7 @@
     "not_found_handling": "single-page-application"
   },
   "workers_dev": true,
+  "preview_urls": false,
   "vars": { "BACKEND_ORIGIN": "https://assess-api.feichuan.ltd" },
   "routes": [
     { "pattern": "assess.feichuan.ltd", "custom_domain": true }
