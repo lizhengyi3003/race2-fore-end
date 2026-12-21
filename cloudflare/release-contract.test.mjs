@@ -131,6 +131,24 @@ class Domain(OfflinePublication):
         _, receipt, _ = invoke()
         self.assertEqual(receipt['status'], 'success')
         self.assertNotIn('enabled', receipt['after_domains'][0])
+    def test_case_and_terminal_dot_are_normalized_for_the_exact_domain(self):
+        _, invoke = self.fixture(change={'domains_after':[{
+            'hostname':'ASSESS.FEICHUAN.LTD.', 'service':'RACE-FORE-END', 'environment':'PRODUCTION',
+            'id':'domain-fixture', 'zone_id':'zone-fixture'}]})
+        _, receipt, _ = invoke()
+        self.assertEqual(receipt['status'], 'success')
+        self.assertEqual(len(receipt['after_domains']), 1)
+    def test_extra_production_custom_domain_is_rejected(self):
+        expected = {'hostname':'assess.feichuan.ltd', 'service':'race-fore-end', 'environment':'production'}
+        extra = {'hostname':'extra.feichuan.ltd', 'service':'race-fore-end', 'environment':'production'}
+        _, invoke = self.fixture(change={'domains_after':[expected, extra]})
+        with self.assertRaisesRegex(ValueError, 'Production custom domain mismatch'):
+            invoke()
+    def test_duplicate_production_custom_domain_is_rejected(self):
+        expected = {'hostname':'assess.feichuan.ltd', 'service':'race-fore-end', 'environment':'production'}
+        _, invoke = self.fixture(change={'domains_after':[expected, dict(expected)]})
+        with self.assertRaisesRegex(ValueError, 'Production custom domain mismatch'):
+            invoke()
     def test_wrong_hostname_service_environment_rejected(self):
         for field, value in [('hostname','other.invalid'),('service','other-worker'),('environment','staging'),
                              ('environment',None)]:
