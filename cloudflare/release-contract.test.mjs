@@ -82,9 +82,14 @@ class OfflinePublication(unittest.TestCase):
                 return [dict(hostname='assess.feichuan.ltd', service='race-fore-end',
                              environment='production', id='domain-fixture', zone_id='zone-fixture',
                              **{}) | change.get('domain', {})]
+            if path.endswith('/workers/subdomain'):
+                account_subdomain = change.get('account_subdomain','account')
+                if capture.get('wrangler_env') and 'account_subdomain_after' in change:
+                    account_subdomain = change['account_subdomain_after']
+                return {'subdomain':account_subdomain}
             if path.endswith('/subdomain'):
-                return {'enabled':capture.get('config', config)['workers_dev'],'previews_enabled':False,
-                        'subdomain':'account'} | change.get('subdomain', {})
+                return {'enabled':capture.get('config', config)['workers_dev'],
+                        'previews_enabled':False} | change.get('subdomain', {})
             if path.endswith('/versions/' + version):
                 message = capture['message']
                 if change.get('message') == 'wrong': message = 'wrong-provider-commitment'
@@ -341,9 +346,18 @@ class Policy(OfflinePublication):
         self.assertEqual(captured['config'],changed)
         self.assertIs(receipt['subdomain']['enabled'],True)
         self.assertEqual(receipt['preview_url'],'https://race-fore-end-preview-fixture.account.workers.dev')
+        self.assertIs(receipt['before']['subdomain']['enabled'],False)
+        self.assertNotIn('subdomain', receipt['before']['subdomain'])
+        self.assertEqual(receipt['before']['account_subdomain'],{'subdomain':'account'})
+        self.assertEqual(receipt['account_subdomain'],{'subdomain':'account'})
         self.assertEqual(receipt['before']['domains'],[])
         self.assertEqual(receipt['after_domains'],[])
         self.assertEqual(config,before)
+
+    def test_preview_account_subdomain_change_after_upload_fails_readback(self):
+        _, invoke = self.fixture(operation='preview', change={'account_subdomain_after':'changed-account'})
+        with self.assertRaisesRegex(ValueError, 'Provider workers.dev subdomain changed during preview publication'):
+            invoke()
 
     def test_phase_endpoint_or_version_url_readback_drift_rejected(self):
         for operation, policy in [('production',{'enabled':True}),('preview',{'enabled':False}),

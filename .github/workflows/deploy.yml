@@ -456,13 +456,14 @@ jobs:
               receipt['before'] = dict(deployments=safe_prior,
                       domains=cf(base + '/domains?service=' + quote(config['name'])),
                       subdomain=cf(script + '/subdomain'),
+                      account_subdomain=(cf(base + '/subdomain') if OPERATION == 'preview' else None),
                       settings={k:settings.get(k) for k in ['compatibility_date','compatibility_flags','observability']},
                       bindings=[{k:b[k] for k in ['name','type'] if k in b} |
                                 ({'text':b['text']} if b.get('name') == 'BACKEND_ORIGIN' else {})
                                 for b in settings.get('bindings',[])])
               if OPERATION == 'preview':
                   url = preview_origin(os.environ.get('PREVIEW_URL',''), config['name'],
-                                       receipt['before']['subdomain'].get('subdomain',''))
+                                       receipt['before']['account_subdomain'].get('subdomain',''))
                   receipt['preview_url'] = url
                   if receipt['before']['domains']:
                       receipt['status'] = 'failed-needs-review'
@@ -528,8 +529,11 @@ jobs:
                   require(subdomain.get('enabled') is config['workers_dev'] and subdomain.get('previews_enabled') is False,
                           'Active-worker origin/version-preview policy drift')
                   if OPERATION == 'preview':
-                      require(subdomain.get('subdomain') == receipt['before']['subdomain'].get('subdomain'),
+                      account_subdomain = cf(base + '/subdomain')
+                      require(account_subdomain.get('subdomain') ==
+                              receipt['before']['account_subdomain'].get('subdomain'),
                               'Provider workers.dev subdomain changed during preview publication')
+                      receipt['account_subdomain'] = account_subdomain
                   receipt['subdomain'] = subdomain
                   receipt['checks'].append('preview-policy')
                   receipt['after_domains'] = cf(base + '/domains?service=' + quote(config['name']))
