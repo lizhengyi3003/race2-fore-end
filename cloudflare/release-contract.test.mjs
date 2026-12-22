@@ -195,7 +195,7 @@ class Message(OfflinePublication):
                  ('release','Preview provenance commitment mismatch'),
                  ('worker','Preview receipt Worker does not match the approved preview Worker'),
                  ('preview_url','Preview receipt URL does not match the provider-reported subdomain'),
-                 ('subdomain','Preview host does not match exact Worker origin')]
+                 ('account_subdomain','Preview host does not match exact Worker origin')]
         for change, error in cases:
             with self.subTest(change=change):
                 receipt = copy.deepcopy(original)
@@ -204,7 +204,7 @@ class Message(OfflinePublication):
                     receipt['provenance'][change] = 'forged'
                 elif change == 'worker': receipt['worker'] = 'race-fore-end-preview-impostor'
                 elif change == 'preview_url': receipt['preview_url'] = 'https://race-fore-end-preview-impostor.account.workers.dev'
-                elif change == 'subdomain': receipt['subdomain']['subdomain'] = 'wrong-account'
+                elif change == 'account_subdomain': receipt['account_subdomain']['subdomain'] = 'wrong-account'
                 data = io.BytesIO()
                 with zipfile.ZipFile(data,'w') as z: z.writestr('receipt.json',json.dumps(receipt))
                 archive = data.getvalue()

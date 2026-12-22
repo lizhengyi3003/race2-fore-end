@@ -420,7 +420,7 @@ jobs:
               require(receipt.get('worker') == approved_worker,
                       'Preview receipt Worker does not match the approved preview Worker')
               expected_preview_url = preview_origin(os.environ.get('PREVIEW_URL',''), approved_worker,
-                                                    receipt.get('subdomain', {}).get('subdomain',''))
+                                                    receipt.get('account_subdomain', {}).get('subdomain',''))
               require(receipt.get('preview_url') == expected_preview_url,
                       'Preview receipt URL does not match the provider-reported subdomain')
               require(receipt.get('before', {}).get('domains') == [] and receipt.get('after_domains') == [],
