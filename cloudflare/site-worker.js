@@ -2,7 +2,9 @@ export default {
   async fetch(request, env) {
     const incoming = new URL(request.url)
     if (incoming.pathname === '/healthz') {
-      return Response.json({ status: 'ok', service: 'race3-frontend' })
+      return Response.json({
+        status: 'ok', service: 'race3-frontend', revision: env.WORKER_VERSION?.tag || null,
+      }, { headers: { 'Cache-Control': 'no-store' } })
     }
     const backendPath = incoming.pathname.startsWith('/api/') ||
       incoming.pathname === '/admin' || incoming.pathname.startsWith('/admin/')

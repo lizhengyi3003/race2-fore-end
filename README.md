@@ -3,7 +3,7 @@
 
 # 涉农信贷风控系统 · 竞赛前端（fore-end）
 
-> 2026-11-10 生产部署：源仓库为 race2-fore-end，静态资源和 API 网关由 race-fore-end Worker 托管；所有域名统一使用同域 `/api/v1`。当前部署与 CI 配置以 [cloudflare/DEPLOYMENT.md](cloudflare/DEPLOYMENT.md) 和 wrangler.jsonc 为准，文末旧网关与 dev 分流架构仅供历史参考。
+> 源码目标域名为 `assess.feichuan.ltd`，API 上游为 `https://assess-api.feichuan.ltd`。CI 只构建并验证不可变候选；生产发布需要独立人工操作。此源码合同不证明线上资产已更新，发布边界见 [cloudflare/DEPLOYMENT.md](cloudflare/DEPLOYMENT.md)。
 
 > "挑战杯"全国大学生课外学术科技作品竞赛
 > 面向用户的演示前端：数据录入 → 信用评估 → 结果展示，配套数据看板与团队介绍
@@ -102,26 +102,21 @@ npm run format:check  # prettier --check
 npm run build         # vue-tsc + vite 构建验证
 ```
 
-## 部署架构
+## 部署架构与发布
 
-前端通过 **Cloudflare Workers** 部署（非 Pages），推送到 `main` 分支自动构建上线。
+本仓库的发布目标是 **Cloudflare Workers Static Assets**（非 Pages）。
 
 ```mermaid
 flowchart LR
-    U[浏览器] --> F["前端 Worker race-fore-end<br/>intellicoretech.cn"]
-    F --> G["API 网关 Worker intellicore-worker<br/>api.intellicoretech.cn"]
-    G --> T["Cloudflare Tunnel<br/>race-backend-tunnel"]
-    T --> B["后端 FastAPI<br/>8.156.70.151:8000"]
+    U[浏览器] --> F["race-fore-end Worker<br/>assess.feichuan.ltd"]
+    F --> B["assess-api.feichuan.ltd<br/>现有 API 上游"]
 ```
 
-- 前端静态站：Worker `race-fore-end`，自定义域名 `intellicoretech.cn`，git 集成自动部署
-- API 网关：Worker `intellicore-worker`，路由 `api.intellicoretech.cn/*`，将请求代理到 `backend.intellicoretech.cn`
-- 后端隧道：`race-backend-tunnel`（backend.intellicoretech.cn → 后端 :8000）
-- 网关源码存档：`cloudflare/intellicore-worker/`（worker.js / metadata.json / wrangler.jsonc）
+- 浏览器使用同源 `/api/v1`；Worker 将 API 和管理端请求转发到配置的后端上游。
+- CI 对 `main` 和 `dev` 的每次 push（包括文档改动）构建并记录固定来源、运行次数、制品 ID、摘要和 payload 摘要。文档 push 也会触发验证，`dev` 候选不能用于生产。
+- CI 成功只准备候选，不会发布。生产操作须单独人工 dispatch，并校验当前 `main`、精确候选及预览审阅回执。
+- 生产保留 `workers_dev=false` 和 `preview_urls=false`。独立预览只定义隔离发布合同，不创建 Cloudflare 资源。
+- `/healthz` 返回 Worker 绑定的完整来源版本并设置 `Cache-Control: no-store`；它不代表后端或业务端到端验收。
+- `npm run deploy` 会拒绝绕过不可变候选的直接发布。外部管理员权限不受 GitHub Actions YAML 条件约束。
 
-### 本地部署步骤（若需手动）
-
-1. `npm run build` 生成 `dist`
-2. 上传到 `race-fore-end` Worker（静态资源 Worker，或用 wrangler `[assets]`）
-3. 默认按域名自动选择生产或预览 API；如需覆盖，再配置 `.env.production` 中的 `VITE_API_BASE_URL`
-4. 部署后访问 https://intellicoretech.cn
+发布失败需人工复核，不盲目重试或自动回滚；回退时保留此前已验证 Worker 版本、不可变候选和域名/绑定记录。详见 [部署手册](cloudflare/DEPLOYMENT.md)。
